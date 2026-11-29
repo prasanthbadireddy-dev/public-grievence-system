@@ -172,56 +172,37 @@ def render_email_template(template_str: str, **kwargs) -> str:
     template = Template(template_str)
     return template.render(**kwargs)
 
-_cached_brevo_sender = None
-
-def get_brevo_verified_sender(api_key: str, fallback_email: str) -> str:
-    """Query Brevo API to dynamically get the first active verified sender."""
-    global _cached_brevo_sender
-    if _cached_brevo_sender:
-        return _cached_brevo_sender
-    try:
-        import requests
-        resp = requests.get(
-            "https://api.brevo.com/v3/senders",
-            headers={"api-key": api_key, "accept": "application/json"},
-            timeout=8
-        )
-        if resp.status_code == 200:
-            senders = resp.json().get("senders", [])
-            for s in senders:
-                if s.get("active") and s.get("email"):
-                    _cached_brevo_sender = s["email"]
-                    logger.info(f"Auto-detected verified Brevo sender: {_cached_brevo_sender}")
-                    return _cached_brevo_sender
-    except Exception as e:
-        logger.warning(f"Could not auto-detect Brevo sender: {e}")
-    return fallback_email
-
 def send_email_via_brevo(api_key: str, sender_email: str, to_email: str, subject: str, html_content: str, qr_code_bytes: bytes) -> bool:
     """Send email over HTTPS (Port 443) via Brevo API - works on Render Free Tier."""
     try:
         import requests
-        verified_sender = get_brevo_verified_sender(api_key, sender_email)
+        sender = (sender_email or "").strip() or "prasanthbadireddy2005@gmail.com"
         url = "https://api.brevo.com/v3/smtp/email"
         headers = {
             "api-key": api_key,
             "Content-Type": "application/json",
             "accept": "application/json"
         }
+        
+        # Embed inline QR code directly and attach
+        b64_qr = None
+        if qr_code_bytes:
+            b64_qr = base64.b64encode(qr_code_bytes).decode('utf-8')
+            html_content = html_content.replace('cid:qrcode_img', f'data:image/png;base64,{b64_qr}')
+
         payload = {
-            "sender": {"name": "Public Grievance Portal", "email": verified_sender},
+            "sender": {"name": "Public Grievance Portal", "email": sender},
             "to": [{"email": to_email}],
             "subject": subject,
             "htmlContent": html_content
         }
-        if qr_code_bytes:
-            b64_qr = base64.b64encode(qr_code_bytes).decode('utf-8')
+        if b64_qr:
             payload["attachment"] = [
                 {"name": "qrcode.png", "content": b64_qr}
             ]
         resp = requests.post(url, headers=headers, json=payload, timeout=15)
         if resp.status_code in (200, 201, 202):
-            logger.info(f"Email sent successfully to {to_email} via Brevo API (sender: {verified_sender})")
+            logger.info(f"Email sent successfully to {to_email} via Brevo API (sender: {sender})")
             return True
         else:
             logger.error(f"Brevo API error: {resp.status_code} - {resp.text}")
