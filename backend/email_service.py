@@ -172,8 +172,83 @@ def render_email_template(template_str: str, **kwargs) -> str:
     template = Template(template_str)
     return template.render(**kwargs)
 
+def send_email_via_brevo(api_key: str, sender_email: str, to_email: str, subject: str, html_content: str, qr_code_bytes: bytes) -> bool:
+    """Send email over HTTPS (Port 443) via Brevo API - works on Render Free Tier."""
+    try:
+        import requests
+        url = "https://api.brevo.com/v3/smtp/email"
+        headers = {
+            "api-key": api_key,
+            "Content-Type": "application/json",
+            "accept": "application/json"
+        }
+        payload = {
+            "sender": {"name": "Public Grievance Portal", "email": sender_email},
+            "to": [{"email": to_email}],
+            "subject": subject,
+            "htmlContent": html_content
+        }
+        if qr_code_bytes:
+            payload["attachment"] = [{
+                "name": "qrcode_img",
+                "content": base64.b64encode(qr_code_bytes).decode('utf-8')
+            }]
+        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code in (200, 201, 202):
+            logger.info(f"Email sent successfully to {to_email} via Brevo API")
+            return True
+        else:
+            logger.error(f"Brevo API error: {resp.status_code} - {resp.text}")
+            return False
+    except Exception as e:
+        logger.error(f"Failed to send email via Brevo API: {e}")
+        return False
+
+def send_email_via_resend(api_key: str, sender_email: str, to_email: str, subject: str, html_content: str, qr_code_bytes: bytes) -> bool:
+    """Send email over HTTPS (Port 443) via Resend API - works on Render Free Tier."""
+    try:
+        import requests
+        url = "https://api.resend.com/emails"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        }
+        from_email = sender_email if ("@" in sender_email and not sender_email.endswith("@gmail.com")) else "onboarding@resend.dev"
+        payload = {
+            "from": f"Public Grievance Portal <{from_email}>",
+            "to": [to_email],
+            "subject": subject,
+            "html": html_content
+        }
+        if qr_code_bytes:
+            payload["attachments"] = [{
+                "filename": "qrcode.png",
+                "content": base64.b64encode(qr_code_bytes).decode('utf-8')
+            }]
+        resp = requests.post(url, headers=headers, json=payload, timeout=15)
+        if resp.status_code in (200, 201, 202):
+            logger.info(f"Email sent successfully to {to_email} via Resend API")
+            return True
+        else:
+            logger.error(f"Resend API error: {resp.status_code} - {resp.text}")
+            return False
+    except Exception as e:
+        logger.error(f"Failed to send email via Resend API: {e}")
+        return False
+
 def send_email_with_qr(to_email: str, subject: str, html_content: str, qr_code_bytes: bytes) -> bool:
-    """Core function to send HTML email with embedded QR code using SMTP."""
+    """Core function to send HTML email with embedded QR code. Supports Brevo/Resend HTTPS APIs (Port 443) and SMTP."""
+    brevo_api_key = os.getenv("BREVO_API_KEY", "").strip()
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+
+    if brevo_api_key:
+        sender = os.getenv("SMTP_EMAIL", "").strip() or "notifications@grievance-portal.org"
+        return send_email_via_brevo(brevo_api_key, sender, to_email, subject, html_content, qr_code_bytes)
+
+    if resend_api_key:
+        sender = os.getenv("SMTP_EMAIL", "").strip()
+        return send_email_via_resend(resend_api_key, sender, to_email, subject, html_content, qr_code_bytes)
+
     server_host, port, sender_email, app_pwd = get_smtp_config()
     if not sender_email or not app_pwd:
         logger.error("SMTP credentials not configured. Skipping email.")
