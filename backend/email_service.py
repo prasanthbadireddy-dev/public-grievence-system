@@ -10,13 +10,26 @@ from email.mime.image import MIMEImage
 from dotenv import load_dotenv
 from jinja2 import Template
 
-# Load environment variables from .env
-load_dotenv()
+# Load environment variables from backend/.env and current working directory
+_backend_dir = os.path.dirname(os.path.abspath(__file__))
+_dotenv_backend = os.path.join(_backend_dir, ".env")
+if os.path.exists(_dotenv_backend):
+    load_dotenv(dotenv_path=_dotenv_backend)
+load_dotenv()  # also load root .env or cwd .env if present
 
-SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com")
-SMTP_PORT = int(os.getenv("SMTP_PORT", 587))
-SMTP_EMAIL = os.getenv("SMTP_EMAIL", "")
-SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
+def get_smtp_config():
+    """Retrieve current SMTP configuration, dynamically reading environment."""
+    server = os.getenv("SMTP_SERVER", "smtp.gmail.com").strip()
+    try:
+        port = int(os.getenv("SMTP_PORT", 465))
+    except (ValueError, TypeError):
+        port = 465
+    email = os.getenv("SMTP_EMAIL", "").strip()
+    # Gmail App Passwords are 16 chars — strip spaces if copied with spaces
+    app_pwd = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    return server, port, email, app_pwd
+
+SMTP_SERVER, SMTP_PORT, SMTP_EMAIL, SMTP_APP_PASSWORD = get_smtp_config()
 
 logger = logging.getLogger("email_service")
 logger.setLevel(logging.INFO)
@@ -159,16 +172,17 @@ def render_email_template(template_str: str, **kwargs) -> str:
     template = Template(template_str)
     return template.render(**kwargs)
 
-def send_email_with_qr(to_email: str, subject: str, html_content: str, qr_code_bytes: bytes):
+def send_email_with_qr(to_email: str, subject: str, html_content: str, qr_code_bytes: bytes) -> bool:
     """Core function to send HTML email with embedded QR code using SMTP."""
-    if not SMTP_EMAIL or not SMTP_APP_PASSWORD:
+    server_host, port, sender_email, app_pwd = get_smtp_config()
+    if not sender_email or not app_pwd:
         logger.error("SMTP credentials not configured. Skipping email.")
         return False
         
     try:
         msg = MIMEMultipart('related')
         msg['Subject'] = subject
-        msg['From'] = f"Grievance Portal <{SMTP_EMAIL}>"
+        msg['From'] = f"Grievance Portal <{sender_email}>"
         msg['To'] = to_email
 
         # Attach HTML content
@@ -186,9 +200,16 @@ def send_email_with_qr(to_email: str, subject: str, html_content: str, qr_code_b
             img.add_header('Content-Disposition', 'inline', filename='qrcode.png')
             msg.attach(img)
 
-        with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
-            server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
-            server.send_message(msg)
+        # Use direct SSL for port 465, or STARTTLS for port 587 / others
+        if port == 465:
+            with smtplib.SMTP_SSL(server_host, port, timeout=15) as server:
+                server.login(sender_email, app_pwd)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(server_host, port, timeout=15) as server:
+                server.starttls()
+                server.login(sender_email, app_pwd)
+                server.send_message(msg)
             
         logger.info(f"Email sent successfully to {to_email}")
         return True
@@ -196,11 +217,11 @@ def send_email_with_qr(to_email: str, subject: str, html_content: str, qr_code_b
         logger.error(f"Failed to send email to {to_email}: {e}")
         return False
 
-def send_registration_email(complaint: dict, base_domain: str = "http://127.0.0.1:5000"):
+def send_registration_email(complaint: dict, base_domain: str = "http://127.0.0.1:5000") -> bool:
     """Format and send the registration email."""
     if not complaint.get('email'):
         logger.warning(f"No email provided for complaint {complaint.get('complaint_id')}. Skipping email.")
-        return
+        return False
 
     track_url = f"{base_domain}/track?id={complaint['complaint_id']}"
     qr_bytes = generate_qr_code(track_url)
@@ -223,12 +244,12 @@ def send_registration_email(complaint: dict, base_domain: str = "http://127.0.0.
     )
     
     subject = f"Grievance Registered - ID: {complaint['complaint_id']}"
-    send_email_with_qr(complaint['email'], subject, html, qr_bytes)
+    return send_email_with_qr(complaint['email'], subject, html, qr_bytes)
 
-def send_status_email(complaint: dict, new_status: str, note: str, base_domain: str = "http://127.0.0.1:5000"):
+def send_status_email(complaint: dict, new_status: str, note: str, base_domain: str = "http://127.0.0.1:5000") -> bool:
     """Format and send the status update email."""
     if not complaint.get('email'):
-        return
+        return False
 
     track_url = f"{base_domain}/track?id={complaint['complaint_id']}"
     qr_bytes = generate_qr_code(track_url)
@@ -246,4 +267,4 @@ def send_status_email(complaint: dict, new_status: str, note: str, base_domain: 
     )
     
     subject = f"Grievance Status Update - {new_status} (ID: {complaint['complaint_id']})"
-    send_email_with_qr(complaint['email'], subject, html, qr_bytes)
+    return send_email_with_qr(complaint['email'], subject, html, qr_bytes)

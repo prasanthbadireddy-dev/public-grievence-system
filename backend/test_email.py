@@ -1,6 +1,13 @@
-import email_service
+import os
 import sys
 import logging
+
+# Ensure backend directory is in sys.path
+backend_dir = os.path.dirname(os.path.abspath(__file__))
+if backend_dir not in sys.path:
+    sys.path.insert(0, backend_dir)
+
+import email_service
 
 logging.basicConfig(level=logging.INFO)
 
@@ -18,8 +25,12 @@ dummy_complaint = {
 
 try:
     print("Attempting to send test registration email...")
-    email_service.send_registration_email(dummy_complaint)
-    print("Test email sent successfully!")
+    success = email_service.send_registration_email(dummy_complaint)
+    if success:
+        print("Test email sent successfully!")
+    else:
+        print("Failed to send test email (check credentials or connection).")
+        sys.exit(1)
 except Exception as e:
     print(f"Failed to send email: {e}")
     sys.exit(1)
