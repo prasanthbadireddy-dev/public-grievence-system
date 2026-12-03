@@ -91,16 +91,19 @@ def init_db():
             possible_duplicates TEXT,
             parent_id TEXT,
             duplicate_count INTEGER DEFAULT 0,
-            evidence_files TEXT
+            evidence_files TEXT,
+            latitude REAL,
+            longitude REAL
         )
     ''')
 
-    # Migration: add evidence_files column if it doesn't exist (for existing DBs)
-    try:
-        c.execute("ALTER TABLE complaints ADD COLUMN evidence_files TEXT")
-        conn.commit()
-    except Exception:
-        pass  # Column already exists
+    # Migration: add missing columns if they don't exist (for existing DBs)
+    for col_def in ("evidence_files TEXT", "latitude REAL", "longitude REAL"):
+        try:
+            c.execute(f"ALTER TABLE complaints ADD COLUMN {col_def}")
+            conn.commit()
+        except Exception:
+            pass  # Column already exists
 
     c.execute('''
         CREATE TABLE IF NOT EXISTS system_settings (
@@ -579,7 +582,9 @@ def tfidf_vectorize(texts: list[str]) -> list[dict]:
         "the","a","an","is","it","in","on","at","to","for","of","and","or","but",
         "this","that","with","from","by","as","are","was","were","be","been","have",
         "has","had","do","does","did","not","no","so","if","we","i","you","he","she",
-        "they","my","your","our","their","its","will","would","could","should","may","might"
+        "they","my","your","our","their","its","will","would","could","should","may","might",
+        "area","locality","problem","issue","complaint","severe","days","weeks","months",
+        "past","since","facing","feeling","please","kindly","request","near"
     }
     tokenized = []
     for text in texts:
@@ -619,11 +624,97 @@ def cosine_similarity(v1: dict, v2: dict) -> float:
     return dot / (mag1 * mag2)
 
 
-def find_duplicates(new_text: str, threshold: float = 0.65) -> list:
-    """Find existing complaints similar to the new one."""
+def parse_coordinates(lat, lng, address: str = "") -> tuple[float | None, float | None]:
+    """Extract valid (lat, lng) floats from explicit fields or 'Lat: X, Lng: Y' address text."""
+    try:
+        if lat is not None and lng is not None and str(lat).strip() != "" and str(lng).strip() != "":
+            lat_f = float(lat)
+            lng_f = float(lng)
+            if -90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0:
+                return lat_f, lng_f
+    except (ValueError, TypeError):
+        pass
+
+    if address:
+        m = re.search(r'lat\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*(?:lng|lon)\s*:\s*(-?\d+(?:\.\d+)?)', address, re.IGNORECASE)
+        if m:
+            try:
+                lat_f = float(m.group(1))
+                lng_f = float(m.group(2))
+                if -90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0:
+                    return lat_f, lng_f
+            except (ValueError, TypeError):
+                pass
+    return None, None
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Calculate great-circle distance in kilometers between two GPS points."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def is_same_radius_or_location(
+    addr1: str, lat1, lng1,
+    addr2: str, lat2, lng2,
+    radius_km: float = 0.5
+) -> bool:
+    """Check whether two complaints are within the same 500m GPS radius or matching locality address."""
+    c_lat1, c_lng1 = parse_coordinates(lat1, lng1, addr1)
+    c_lat2, c_lng2 = parse_coordinates(lat2, lng2, addr2)
+    if c_lat1 is not None and c_lng1 is not None and c_lat2 is not None and c_lng2 is not None:
+        return haversine_km(c_lat1, c_lng1, c_lat2, c_lng2) <= radius_km
+
+    norm1 = re.sub(r'\s+', ' ', (addr1 or "").lower().strip())
+    norm2 = re.sub(r'\s+', ' ', (addr2 or "").lower().strip())
+    if not norm1 or not norm2:
+        return False
+    if norm1 == norm2:
+        return True
+
+    generic_addr_words = {
+        "india", "andhra", "pradesh", "telangana", "tamil", "nadu", "karnataka",
+        "maharashtra", "kerala", "state", "district", "mandal", "taluk", "city",
+        "town", "village", "road", "rd", "street", "st", "lane", "avenue", "ave",
+        "main", "cross", "near", "opp", "opposite", "behind", "beside", "pin",
+        "pincode", "area", "colony", "nagar"
+    }
+    raw1 = set(re.findall(r'\b\w+\b', norm1))
+    raw2 = set(re.findall(r'\b\w+\b', norm2))
+    spec1 = raw1 - generic_addr_words
+    spec2 = raw2 - generic_addr_words
+
+    if spec1 and spec2:
+        overlap = spec1 & spec2
+        union = spec1 | spec2
+        jaccard = len(overlap) / len(union)
+        return len(overlap) >= 2 and jaccard >= 0.6
+
+    overlap = raw1 & raw2
+    union = raw1 | raw2
+    return bool(union) and len(overlap) >= 2 and (len(overlap) / len(union)) >= 0.6
+
+
+def find_duplicates(
+    new_text: str,
+    threshold: float = 0.65,
+    department: str | None = None,
+    category: str | None = None,
+    limit: int | None = 3
+) -> list:
+    """Find existing complaints similar to the new one, scoped to the same department/category when given."""
     complaints = get_all_complaints()
+    if department:
+        complaints = [c for c in complaints if c.get("department") == department]
+    if category:
+        complaints = [c for c in complaints if c.get("category") == category]
     if not complaints:
         return []
+
     existing_texts = [c.get("description", "") for c in complaints]
     all_texts = existing_texts + [new_text]
     vectors = tfidf_vectorize(all_texts)
@@ -637,10 +728,12 @@ def find_duplicates(new_text: str, threshold: float = 0.65) -> list:
                 "complaint_id": c.get("complaint_id", ""),
                 "similarity":   round(sim, 3),
                 "category":     c.get("category", ""),
+                "department":   c.get("department", ""),
                 "status":       c.get("status", "Pending"),
                 "created_at":   c.get("created_at", ""),
             })
-    return sorted(duplicates, key=lambda x: -x["similarity"])[:3]
+    sorted_dups = sorted(duplicates, key=lambda x: -x["similarity"])
+    return sorted_dups[:limit] if limit is not None else sorted_dups
 
 
 # ─────────────────────────────────────────────────────────────
@@ -725,8 +818,12 @@ def api_analyze():
 
     result = analyze_text(text)
 
-    if data.get("check_duplicates", True):
-        result["duplicates"] = find_duplicates(text)
+    if data.get("check_duplicates", True) and get_settings()["duplicate"]:
+        result["duplicates"] = find_duplicates(
+            text,
+            department=result.get("department"),
+            category=result.get("category"),
+        )
     else:
         result["duplicates"] = []
 
@@ -840,43 +937,62 @@ def submit_complaint():
 
     # Run AI analysis
     analysis = analyze_text(text)
+    new_lat, new_lng = parse_coordinates(data.get("latitude"), data.get("longitude"), address)
 
-    # Check duplicates and escalating priority (use threshold from settings, converted to 0–1 scale)
-    dup_threshold = settings["threshold"] / 100.0 if settings["duplicate"] else 1.1
-    dups = find_duplicates(text, threshold=0.10)  # Keep 0.10 for grouping; threshold controls AI routing
+    # Check duplicates ONLY within the same department/category AND within the same 500m radius / locality
+    dups = []
     parent_id = None
     is_urgent_escalation = False
-    
-    if dups and dups[0]["similarity"] >= 0.10:
-        existing_id = dups[0]["complaint_id"]
-        # Check if the location is the same (simple text inclusion/match heuristic)
-        conn = get_db()
-        parent = conn.execute("SELECT * FROM complaints WHERE complaint_id = ?", (existing_id,)).fetchone()
-        
-        if parent:
-            # If address is similar (e.g., matching keywords) or exactly same
-            p_addr = parent["address"].lower()
-            n_addr = address.lower()
-            
-            # Simple heuristic: at least 1 word matches in address or exact match
-            addr_words_parent = set(re.findall(r'\\b\\w+\\b', p_addr))
-            addr_words_new = set(re.findall(r'\\b\\w+\\b', n_addr))
-            
-            if p_addr == n_addr or len(addr_words_parent & addr_words_new) >= 2:
-                parent_id = parent["complaint_id"]
-                if parent["parent_id"]: 
-                    parent_id = parent["parent_id"] # Link to root master
-                is_urgent_escalation = True
-                
-                # Update the master complaint to be Critical and increment duplicate count
-                conn.execute('''
-                    UPDATE complaints 
-                    SET priority = 'Critical', duplicate_count = duplicate_count + 1 
-                    WHERE complaint_id = ?
-                ''', (parent_id,))
-                
-        conn.commit()
-        conn.close()
+
+    if settings["duplicate"]:
+        dups = find_duplicates(
+            text,
+            threshold=0.15,
+            department=analysis["department"],
+            category=analysis["category"],
+            limit=None,
+        )
+
+        if dups:
+            conn = get_db()
+            for candidate in dups:
+                existing_id = candidate["complaint_id"]
+                row = conn.execute("SELECT * FROM complaints WHERE complaint_id = ?", (existing_id,)).fetchone()
+                if not row:
+                    continue
+                parent = dict(row)
+
+                # Never group complaints belonging to separate departments
+                if parent.get("department") != analysis["department"] or parent.get("category") != analysis["category"]:
+                    continue
+
+                if is_same_radius_or_location(
+                    parent.get("address", ""), parent.get("latitude"), parent.get("longitude"),
+                    address, new_lat, new_lng,
+                    radius_km=0.5,
+                ):
+                    target_parent_id = parent["parent_id"] or parent["complaint_id"]
+                    if parent.get("parent_id"):
+                        root_row = conn.execute(
+                            "SELECT complaint_id, department FROM complaints WHERE complaint_id = ?",
+                            (target_parent_id,),
+                        ).fetchone()
+                        if not root_row or root_row["department"] != analysis["department"]:
+                            continue
+
+                    parent_id = target_parent_id
+                    is_urgent_escalation = True
+
+                    # Update the master complaint to be Critical and increment duplicate count
+                    conn.execute('''
+                        UPDATE complaints 
+                        SET priority = 'Critical', duplicate_count = duplicate_count + 1 
+                        WHERE complaint_id = ?
+                    ''', (parent_id,))
+                    break
+
+            conn.commit()
+            conn.close()
 
     complaint_id = "PGC-" + datetime.datetime.now().strftime("%Y") + "-" + \
                    str(uuid.uuid4())[:8].upper()
@@ -891,7 +1007,7 @@ def submit_complaint():
         timeline.append({
             "stage": "Escalated",
             "date": datetime.datetime.utcnow().isoformat() + "Z",
-            "note": "Linked to existing issue at same location. Upgraded priority."
+            "note": "Linked to existing issue in same department and radius. Upgraded priority."
         })
 
     complaint = {
@@ -909,7 +1025,7 @@ def submit_complaint():
         "status":        "Registered",
         "created_at":    datetime.datetime.utcnow().isoformat() + "Z",
         "timeline":      timeline,
-        "possible_duplicates": dups,
+        "possible_duplicates": dups[:3],
     }
 
     # evidence_files: list of server-side filenames, provided after upload step
@@ -921,15 +1037,15 @@ def submit_complaint():
             complaint_id, name, phone, email, address, description,
             category, priority, sentiment, department, confidence,
             status, created_at, timeline, possible_duplicates, parent_id, duplicate_count,
-            evidence_files
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            evidence_files, latitude, longitude
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (
         complaint["complaint_id"], complaint["name"], complaint["phone"], complaint["email"],
         complaint["address"], complaint["description"], complaint["category"],
         complaint["priority"], complaint["sentiment"], complaint["department"],
         complaint["confidence"], complaint["status"], complaint["created_at"],
         json.dumps(complaint["timeline"]), json.dumps(complaint["possible_duplicates"]),
-        parent_id, 0, json.dumps(evidence_files)
+        parent_id, 0, json.dumps(evidence_files), new_lat, new_lng
     ))
     conn.commit()
     conn.close()

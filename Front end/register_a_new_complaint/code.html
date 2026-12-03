@@ -591,6 +591,16 @@ function renderFilePreviews() {
 }
 
 // ─── GEOLOCATION ─────────────────────────────────────────────
+let selectedLat = null;
+let selectedLng = null;
+
+document.getElementById('address').addEventListener('input', function() {
+  if (!this.value.trim()) {
+    selectedLat = null;
+    selectedLng = null;
+  }
+});
+
 document.getElementById('geolocate-btn').addEventListener('click', () => {
   const status = document.getElementById('geo-status');
   const geoBtn = document.getElementById('geolocate-btn');
@@ -651,6 +661,8 @@ document.getElementById('geolocate-btn').addEventListener('click', () => {
       geoBtn.disabled = false;
       const lat = pos.coords.latitude;
       const lng = pos.coords.longitude;
+      selectedLat = lat;
+      selectedLng = lng;
       const accuracy = pos.coords.accuracy;
       setStatus('📍 GPS found (\u00b1' + Math.round(accuracy) + 'm). Fetching address...');
 
@@ -727,6 +739,8 @@ document.getElementById('grievance-form').addEventListener('submit', async e => 
     address:     document.getElementById('address').value.trim(),
     description: document.getElementById('description').value.trim(),
     evidence_files: evidenceFilenames,
+    latitude:    selectedLat,
+    longitude:   selectedLng,
   };
 
   try {
